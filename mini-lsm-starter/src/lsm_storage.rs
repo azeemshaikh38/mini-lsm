@@ -31,6 +31,7 @@ use crate::compact::{
 };
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
+use crate::mem_table::MemTable;
 use crate::mvcc::LsmMvccInner;
 
 pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
@@ -224,7 +225,22 @@ impl LsmStorageInner {
         // from being frozen while we are writing to it. Holding the read lock for the
         // duration of the write blocks any freezing thread (which needs state.write())
         // until this write completes.
-        self.state.read().memtable.put(key, value)?;
+        let state = self.state.read();
+        state.memtable.put(key, value)?;
+
+        // Check if the current memtable exceeds target size threshold.
+        if state.memtable.approximate_size() >= self.options.target_sst_size {
+            // Drop the read lock before acquiring state_lock to avoid deadlock.
+            drop(state);
+
+            let state_lock = self.state_lock.lock();
+            // Re-verify under the lock to prevent duplicate freezes from concurrent threads.
+            // The read lock is acquired and dropped within the condition, avoiding deadlocks
+            // when force_freeze_memtable acquires the write lock.
+            if self.state.read().memtable.approximate_size() >= self.options.target_sst_size {
+                self.force_freeze_memtable(&state_lock)?;
+            }
+        }
         Ok(())
     }
 
@@ -254,8 +270,24 @@ impl LsmStorageInner {
     }
 
     /// Force freeze the current memtable to an immutable memtable
+    ///
+    /// NOTE: this function guarantees that the current memtable is frozen and a new one
+    /// is created under all circumstances. It is the caller's responsibility to ensure
+    /// any invariants to be enforced (e.g. not freezing an empty memtable) are checked
+    /// before calling this function.
     pub fn force_freeze_memtable(&self, _state_lock_observer: &MutexGuard<'_, ()>) -> Result<()> {
-        unimplemented!()
+        let new_memtable = Arc::new(MemTable::create(self.next_sst_id()));
+
+        let mut guard = self.state.write();
+        let mut new_state = (**guard).clone();
+
+        // Prepend the old active memtable to the front of imm_memtables (index 0).
+        // This maintains the "latest to earliest" order in `imm_memtables`.
+        let old_memtable = std::mem::replace(&mut new_state.memtable, new_memtable);
+        new_state.imm_memtables.insert(0, old_memtable);
+
+        *guard = Arc::new(new_state);
+        Ok(())
     }
 
     /// Force flush the earliest-created immutable memtable to disk
