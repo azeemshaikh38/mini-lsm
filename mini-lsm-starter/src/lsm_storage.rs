@@ -15,7 +15,6 @@
 #![allow(unused_variables)] // TODO(you): remove this lint after implementing this mod
 #![allow(dead_code)] // TODO(you): remove this lint after implementing this mod
 
-use std::collections::HashMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -27,57 +26,20 @@ use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use crate::block::Block;
 use crate::compact::{
-    CompactionController, CompactionOptions, LeveledCompactionController, LeveledCompactionOptions,
-    SimpleLeveledCompactionController, SimpleLeveledCompactionOptions, TieredCompactionController,
+    CompactionController, CompactionOptions, LeveledCompactionController,
+    SimpleLeveledCompactionController, TieredCompactionController,
 };
 use crate::lsm_iterator::{FusedIterator, LsmIterator};
 use crate::manifest::Manifest;
-use crate::mem_table::MemTable;
 use crate::mvcc::LsmMvccInner;
-use crate::table::SsTable;
 
 pub type BlockCache = moka::sync::Cache<(usize, usize), Arc<Block>>;
 
-/// Represents the state of the storage engine.
-#[derive(Clone)]
-pub struct LsmStorageState {
-    /// The current memtable.
-    pub memtable: Arc<MemTable>,
-    /// Immutable memtables, from latest to earliest.
-    pub imm_memtables: Vec<Arc<MemTable>>,
-    /// L0 SSTs, from latest to earliest.
-    pub l0_sstables: Vec<usize>,
-    /// SsTables sorted by key range; L1 - L_max for leveled compaction, or tiers for tiered
-    /// compaction.
-    pub levels: Vec<(usize, Vec<usize>)>,
-    /// SST objects.
-    pub sstables: HashMap<usize, Arc<SsTable>>,
-}
+pub use crate::lsm_storage_state::LsmStorageState;
 
 pub enum WriteBatchRecord<T: AsRef<[u8]>> {
     Put(T, T),
     Del(T),
-}
-
-impl LsmStorageState {
-    fn create(options: &LsmStorageOptions) -> Self {
-        let levels = match &options.compaction_options {
-            CompactionOptions::Leveled(LeveledCompactionOptions { max_levels, .. })
-            | CompactionOptions::Simple(SimpleLeveledCompactionOptions { max_levels, .. }) => (1
-                ..=*max_levels)
-                .map(|level| (level, Vec::new()))
-                .collect::<Vec<_>>(),
-            CompactionOptions::Tiered(_) => Vec::new(),
-            CompactionOptions::NoCompaction => vec![(1, Vec::new())],
-        };
-        Self {
-            memtable: Arc::new(MemTable::create(0)),
-            imm_memtables: Vec::new(),
-            l0_sstables: Vec::new(),
-            levels,
-            sstables: Default::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +96,28 @@ pub enum CompactionFilter {
 }
 
 /// The storage interface of the LSM tree.
+///
+/// ### Concurrency and Memory Model
+///
+/// Mini-LSM uses a **Copy-on-Write (CoW) Snapshot Isolation** pattern for concurrent reads and writes
+/// without blocking readers:
+///
+/// - **`state: Arc<RwLock<Arc<LsmStorageState>>>`**:
+///   - The actual database state (memtables, SSTables list) is wrapped in an immutable snapshot `Arc<LsmStorageState>`.
+///   - **Readers** acquire the read lock of the outer `RwLock` for a brief moment, clone the `Arc` pointer
+///     (which is extremely cheap, just increments reference count), and release the lock immediately by dropping the guard.
+///     They can then read that snapshot for as long as they need (e.g., during a scan) completely lock-free.
+///   - **Writers** (like background flush or compaction threads) prepare the new state `Arc<LsmStorageState>`
+///     in the background while holding the `state_lock: Mutex<()>` to serialize state transitions.
+///     Once ready, they acquire the write lock of `RwLock`, swap the pointer
+///     (`*state.write() = new_state_arc`), and release the lock. New readers see the new state, while older readers
+///     safely continue reading from their retained `Arc` snapshot. Once their references drop to zero, Rust
+///     automatically garbage-collects the old state.
+///
+/// - **`state_lock: Mutex<()>`**:
+///   - Serializes structural administrative write operations (freezing, flushing, compaction).
+///   - This prevents race conditions among concurrent writes (e.g. concurrent compactions overwriting level listings)
+///     without holding the `state` `RwLock` write lock during slow disk I/O operations.
 pub(crate) struct LsmStorageInner {
     pub(crate) state: Arc<RwLock<Arc<LsmStorageState>>>,
     pub(crate) state_lock: Mutex<()>,
@@ -145,6 +129,153 @@ pub(crate) struct LsmStorageInner {
     pub(crate) manifest: Option<Manifest>,
     pub(crate) mvcc: Option<LsmMvccInner>,
     pub(crate) compaction_filters: Arc<Mutex<Vec<CompactionFilter>>>,
+}
+
+impl LsmStorageInner {
+    pub(crate) fn next_sst_id(&self) -> usize {
+        self.next_sst_id
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn mvcc(&self) -> &LsmMvccInner {
+        self.mvcc.as_ref().unwrap()
+    }
+
+    /// Start the storage engine by either loading an existing directory or creating a new one if the directory does
+    /// not exist.
+    pub(crate) fn open(path: impl AsRef<Path>, options: LsmStorageOptions) -> Result<Self> {
+        let path = path.as_ref();
+        let state = LsmStorageState::create(&options);
+
+        let compaction_controller = match &options.compaction_options {
+            CompactionOptions::Leveled(options) => {
+                CompactionController::Leveled(LeveledCompactionController::new(options.clone()))
+            }
+            CompactionOptions::Tiered(options) => {
+                CompactionController::Tiered(TieredCompactionController::new(options.clone()))
+            }
+            CompactionOptions::Simple(options) => CompactionController::Simple(
+                SimpleLeveledCompactionController::new(options.clone()),
+            ),
+            CompactionOptions::NoCompaction => CompactionController::NoCompaction,
+        };
+
+        let storage = Self {
+            state: Arc::new(RwLock::new(Arc::new(state))),
+            state_lock: Mutex::new(()),
+            path: path.to_path_buf(),
+            block_cache: Arc::new(BlockCache::new(1024)),
+            next_sst_id: AtomicUsize::new(1),
+            compaction_controller,
+            manifest: None,
+            options: options.into(),
+            mvcc: None,
+            compaction_filters: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        Ok(storage)
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        unimplemented!()
+    }
+
+    pub fn add_compaction_filter(&self, compaction_filter: CompactionFilter) {
+        let mut compaction_filters = self.compaction_filters.lock();
+        compaction_filters.push(compaction_filter);
+    }
+
+    /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        // We clone the state Arc here and drop the read lock immediately.
+        // This allows readers to continue reading a consistent (albeit old) snapshot
+        // of the active/immutable memtables without blocking writers.
+        let state = self.state.read().clone();
+
+        // 1. Search the active memtable
+        if let Some(value) = state.memtable.get(key) {
+            if value.is_empty() {
+                return Ok(None); // Tombstone
+            }
+            return Ok(Some(value));
+        }
+
+        // 2. Search immutable memtables (latest to earliest)
+        for memtable in &state.imm_memtables {
+            if let Some(value) = memtable.get(key) {
+                if value.is_empty() {
+                    return Ok(None); // Tombstone
+                }
+                return Ok(Some(value));
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Write a batch of data into the storage. Implement in week 2 day 7.
+    pub fn write_batch<T: AsRef<[u8]>>(&self, _batch: &[WriteBatchRecord<T>]) -> Result<()> {
+        unimplemented!()
+    }
+
+    /// Put a key-value pair into the storage by writing into the current memtable.
+    pub fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        // We do NOT clone the state here because we need to prevent the active memtable
+        // from being frozen while we are writing to it. Holding the read lock for the
+        // duration of the write blocks any freezing thread (which needs state.write())
+        // until this write completes.
+        self.state.read().memtable.put(key, value)?;
+        Ok(())
+    }
+
+    /// Remove a key from the storage by writing an empty value.
+    pub fn delete(&self, key: &[u8]) -> Result<()> {
+        self.put(key, &[])
+    }
+
+    pub(crate) fn path_of_sst_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
+        path.as_ref().join(format!("{:05}.sst", id))
+    }
+
+    pub(crate) fn path_of_sst(&self, id: usize) -> PathBuf {
+        Self::path_of_sst_static(&self.path, id)
+    }
+
+    pub(crate) fn path_of_wal_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
+        path.as_ref().join(format!("{:05}.wal", id))
+    }
+
+    pub(crate) fn path_of_wal(&self, id: usize) -> PathBuf {
+        Self::path_of_wal_static(&self.path, id)
+    }
+
+    pub(super) fn sync_dir(&self) -> Result<()> {
+        unimplemented!()
+    }
+
+    /// Force freeze the current memtable to an immutable memtable
+    pub fn force_freeze_memtable(&self, _state_lock_observer: &MutexGuard<'_, ()>) -> Result<()> {
+        unimplemented!()
+    }
+
+    /// Force flush the earliest-created immutable memtable to disk
+    pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
+        unimplemented!()
+    }
+
+    pub fn new_txn(&self) -> Result<()> {
+        // no-op
+        Ok(())
+    }
+
+    /// Create an iterator over a range of keys.
+    pub fn scan(
+        &self,
+        _lower: Bound<&[u8]>,
+        _upper: Bound<&[u8]>,
+    ) -> Result<FusedIterator<LsmIterator>> {
+        unimplemented!()
+    }
 }
 
 /// A thin wrapper for `LsmStorageInner` and the user interface for MiniLSM.
@@ -239,124 +370,5 @@ impl MiniLsm {
 
     pub fn force_full_compaction(&self) -> Result<()> {
         self.inner.force_full_compaction()
-    }
-}
-
-impl LsmStorageInner {
-    pub(crate) fn next_sst_id(&self) -> usize {
-        self.next_sst_id
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-    }
-
-    pub(crate) fn mvcc(&self) -> &LsmMvccInner {
-        self.mvcc.as_ref().unwrap()
-    }
-
-    /// Start the storage engine by either loading an existing directory or creating a new one if the directory does
-    /// not exist.
-    pub(crate) fn open(path: impl AsRef<Path>, options: LsmStorageOptions) -> Result<Self> {
-        let path = path.as_ref();
-        let state = LsmStorageState::create(&options);
-
-        let compaction_controller = match &options.compaction_options {
-            CompactionOptions::Leveled(options) => {
-                CompactionController::Leveled(LeveledCompactionController::new(options.clone()))
-            }
-            CompactionOptions::Tiered(options) => {
-                CompactionController::Tiered(TieredCompactionController::new(options.clone()))
-            }
-            CompactionOptions::Simple(options) => CompactionController::Simple(
-                SimpleLeveledCompactionController::new(options.clone()),
-            ),
-            CompactionOptions::NoCompaction => CompactionController::NoCompaction,
-        };
-
-        let storage = Self {
-            state: Arc::new(RwLock::new(Arc::new(state))),
-            state_lock: Mutex::new(()),
-            path: path.to_path_buf(),
-            block_cache: Arc::new(BlockCache::new(1024)),
-            next_sst_id: AtomicUsize::new(1),
-            compaction_controller,
-            manifest: None,
-            options: options.into(),
-            mvcc: None,
-            compaction_filters: Arc::new(Mutex::new(Vec::new())),
-        };
-
-        Ok(storage)
-    }
-
-    pub fn sync(&self) -> Result<()> {
-        unimplemented!()
-    }
-
-    pub fn add_compaction_filter(&self, compaction_filter: CompactionFilter) {
-        let mut compaction_filters = self.compaction_filters.lock();
-        compaction_filters.push(compaction_filter);
-    }
-
-    /// Get a key from the storage. In day 7, this can be further optimized by using a bloom filter.
-    pub fn get(&self, _key: &[u8]) -> Result<Option<Bytes>> {
-        unimplemented!()
-    }
-
-    /// Write a batch of data into the storage. Implement in week 2 day 7.
-    pub fn write_batch<T: AsRef<[u8]>>(&self, _batch: &[WriteBatchRecord<T>]) -> Result<()> {
-        unimplemented!()
-    }
-
-    /// Put a key-value pair into the storage by writing into the current memtable.
-    pub fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
-        unimplemented!()
-    }
-
-    /// Remove a key from the storage by writing an empty value.
-    pub fn delete(&self, _key: &[u8]) -> Result<()> {
-        unimplemented!()
-    }
-
-    pub(crate) fn path_of_sst_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
-        path.as_ref().join(format!("{:05}.sst", id))
-    }
-
-    pub(crate) fn path_of_sst(&self, id: usize) -> PathBuf {
-        Self::path_of_sst_static(&self.path, id)
-    }
-
-    pub(crate) fn path_of_wal_static(path: impl AsRef<Path>, id: usize) -> PathBuf {
-        path.as_ref().join(format!("{:05}.wal", id))
-    }
-
-    pub(crate) fn path_of_wal(&self, id: usize) -> PathBuf {
-        Self::path_of_wal_static(&self.path, id)
-    }
-
-    pub(super) fn sync_dir(&self) -> Result<()> {
-        unimplemented!()
-    }
-
-    /// Force freeze the current memtable to an immutable memtable
-    pub fn force_freeze_memtable(&self, _state_lock_observer: &MutexGuard<'_, ()>) -> Result<()> {
-        unimplemented!()
-    }
-
-    /// Force flush the earliest-created immutable memtable to disk
-    pub fn force_flush_next_imm_memtable(&self) -> Result<()> {
-        unimplemented!()
-    }
-
-    pub fn new_txn(&self) -> Result<()> {
-        // no-op
-        Ok(())
-    }
-
-    /// Create an iterator over a range of keys.
-    pub fn scan(
-        &self,
-        _lower: Bound<&[u8]>,
-        _upper: Bound<&[u8]>,
-    ) -> Result<FusedIterator<LsmIterator>> {
-        unimplemented!()
     }
 }
