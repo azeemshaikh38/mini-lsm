@@ -20,41 +20,33 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use anyhow::Result;
-use bytes::Bytes;
-use crossbeam_skiplist::SkipMap;
-use ouroboros::self_referencing;
-
 use crate::iterators::StorageIterator;
 use crate::key::KeySlice;
+use crate::mem_table_data::{MemTableData, MemTableDataRangeIter};
 use crate::table::SsTableBuilder;
 use crate::wal::Wal;
+use anyhow::Result;
+use bytes::Bytes;
 
 /// A basic mem-table based on crossbeam-skiplist.
-///
-/// An initial implementation of memtable is part of week 1, day 1. It will be incrementally implemented in other
-/// chapters of week 1 and week 2.
 pub struct MemTable {
-    map: Arc<SkipMap<Bytes, Bytes>>,
+    map: Arc<MemTableData>,
     wal: Option<Wal>,
     id: usize,
     approximate_size: Arc<AtomicUsize>,
 }
 
-/// Create a bound of `Bytes` from a bound of `&[u8]`.
-pub(crate) fn map_bound(bound: Bound<&[u8]>) -> Bound<Bytes> {
-    match bound {
-        Bound::Included(x) => Bound::Included(Bytes::copy_from_slice(x)),
-        Bound::Excluded(x) => Bound::Excluded(Bytes::copy_from_slice(x)),
-        Bound::Unbounded => Bound::Unbounded,
-    }
+/// An iterator over a range of `MemTable`.
+pub struct MemTableIterator {
+    iter: MemTableDataRangeIter,
+    item: Option<(Bytes, Bytes)>,
 }
 
 impl MemTable {
     /// Create a new mem-table.
     pub fn create(id: usize) -> Self {
         Self {
-            map: Arc::new(SkipMap::new()),
+            map: Arc::new(MemTableData::new()),
             wal: None,
             id,
             approximate_size: Arc::new(AtomicUsize::new(0)),
@@ -123,8 +115,14 @@ impl MemTable {
     }
 
     /// Get an iterator over a range of keys.
-    pub fn scan(&self, _lower: Bound<&[u8]>, _upper: Bound<&[u8]>) -> MemTableIterator {
-        unimplemented!()
+    pub fn scan(&self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> MemTableIterator {
+        let mut iter = MemTableDataRangeIter::create(
+            Arc::clone(&self.map),
+            map_bound(lower),
+            map_bound(upper),
+        );
+        let item = iter.next_entry();
+        MemTableIterator { iter, item }
     }
 
     /// Flush the mem-table to SSTable. Implement in week 1 day 6.
@@ -147,41 +145,32 @@ impl MemTable {
     }
 }
 
-type SkipMapRangeIter<'a> =
-    crossbeam_skiplist::map::Range<'a, Bytes, (Bound<Bytes>, Bound<Bytes>), Bytes, Bytes>;
-
-/// An iterator over a range of `SkipMap`. This is a self-referential structure and please refer to week 1, day 2
-/// chapter for more information.
-///
-/// This is part of week 1, day 2.
-#[self_referencing]
-pub struct MemTableIterator {
-    /// Stores a reference to the skipmap.
-    map: Arc<SkipMap<Bytes, Bytes>>,
-    /// Stores a skipmap iterator that refers to the lifetime of `MemTableIterator` itself.
-    #[borrows(map)]
-    #[not_covariant]
-    iter: SkipMapRangeIter<'this>,
-    /// Stores the current key-value pair.
-    item: (Bytes, Bytes),
+/// Create a bound of `Bytes` from a bound of `&[u8]`.
+pub(crate) fn map_bound(bound: Bound<&[u8]>) -> Bound<Bytes> {
+    match bound {
+        Bound::Included(x) => Bound::Included(Bytes::copy_from_slice(x)),
+        Bound::Excluded(x) => Bound::Excluded(Bytes::copy_from_slice(x)),
+        Bound::Unbounded => Bound::Unbounded,
+    }
 }
 
 impl StorageIterator for MemTableIterator {
     type KeyType<'a> = KeySlice<'a>;
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        &self.item.as_ref().unwrap().1
     }
 
     fn key(&self) -> KeySlice<'_> {
-        unimplemented!()
+        KeySlice::from_slice(&self.item.as_ref().unwrap().0)
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        self.item.is_some()
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        self.item = self.iter.next_entry();
+        Ok(())
     }
 }

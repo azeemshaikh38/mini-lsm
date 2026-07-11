@@ -22,6 +22,7 @@ pub mod lsm_storage;
 pub mod lsm_storage_state;
 pub mod manifest;
 pub mod mem_table;
+pub mod mem_table_data;
 pub mod mvcc;
 pub mod table;
 pub mod wal;
