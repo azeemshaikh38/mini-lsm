@@ -59,7 +59,25 @@ pub struct MergeIterator<I: StorageIterator> {
 
 impl<I: StorageIterator> MergeIterator<I> {
     pub fn create(iters: Vec<Box<I>>) -> Self {
-        unimplemented!()
+        if iters.is_empty() {
+            return Self {
+                iters: BinaryHeap::new(),
+                current: None,
+            };
+        }
+
+        let mut heap = BinaryHeap::new();
+        for (idx, iter) in iters.into_iter().enumerate() {
+            if iter.is_valid() {
+                heap.push(HeapWrapper(idx, iter));
+            }
+        }
+
+        let current = heap.pop();
+        Self {
+            iters: heap,
+            current,
+        }
     }
 }
 
@@ -69,18 +87,64 @@ impl<I: 'static + for<'a> StorageIterator<KeyType<'a> = KeySlice<'a>>> StorageIt
     type KeyType<'a> = KeySlice<'a>;
 
     fn key(&self) -> KeySlice<'_> {
-        unimplemented!()
+        self.current.as_ref().unwrap().1.key()
     }
 
     fn value(&self) -> &[u8] {
-        unimplemented!()
+        self.current.as_ref().unwrap().1.value()
     }
 
     fn is_valid(&self) -> bool {
-        unimplemented!()
+        self.current
+            .as_ref()
+            .map(|x| x.1.is_valid())
+            .unwrap_or(false)
     }
 
     fn next(&mut self) -> Result<()> {
-        unimplemented!()
+        // Pop and advance any duplicate keys from other iterators matching current's key.
+        // This will run k*O(logN) operations.
+        // where, k is the number of iterators containing the duplicate key
+        //        N is the number of total iterators in the min-heap.
+        while let Some(mut inner_iter) = self.iters.peek_mut() {
+            if inner_iter.1.key() == self.current.as_ref().unwrap().1.key() {
+                // Advance to next and remove from min-heap if invalid.
+                if let Err(e) = inner_iter.1.next() {
+                    std::collections::binary_heap::PeekMut::pop(inner_iter);
+                    return Err(e);
+                }
+                if !inner_iter.1.is_valid() {
+                    std::collections::binary_heap::PeekMut::pop(inner_iter);
+                }
+            } else {
+                break;
+            }
+        }
+
+        self.current.as_mut().unwrap().1.next()?;
+        if !self.current.as_ref().unwrap().1.is_valid() {
+            self.current = self.iters.pop();
+        } else if let Some(mut top) = self.iters.peek_mut() {
+            // Rust's BinaryHeap is a max-heap. So if `self.current` > top, then there is no reason
+            // to modify `self.current`. If not, we do a memory swap and PeekMut::Drop will reorder
+            // the heap.
+            if *self.current.as_ref().unwrap() < *top {
+                std::mem::swap(self.current.as_mut().unwrap(), &mut *top);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn num_active_iterators(&self) -> usize {
+        self.current
+            .as_ref()
+            .map(|x| x.1.num_active_iterators())
+            .unwrap_or(0)
+            + self
+                .iters
+                .iter()
+                .map(|x| x.1.num_active_iterators())
+                .sum::<usize>()
     }
 }
